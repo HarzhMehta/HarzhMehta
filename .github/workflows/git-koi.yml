@@ -5,40 +5,64 @@ on:
     - cron: "0 0 * * *"
   workflow_dispatch:
 
+concurrency:
+  group: git-koi-output
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      # The v1.0.2 release has no Sigstore bundle required by the upstream
+      # composite action. Build pinned source instead of skipping verification.
+      - name: Checkout pinned Git Koi source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: yalongwastaken/git-koi
+          ref: 02d95380388fac1075da98cb65953e425116e0be
+          path: .git-koi-source
+          persist-credentials: false
+
+      - name: Build Git Koi from source
+        run: |
+          rustup toolchain install 1.88.0 --profile minimal
+          cargo +1.88.0 build --release --locked --manifest-path .git-koi-source/Cargo.toml
 
       - name: Generate Git Koi GIF
-        uses: yalongwastaken/git-koi@main
-        with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          output: ./git-koi.gif
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KOI_LOGIN: ${{ github.repository_owner }}
+        run: |
+          .git-koi-source/target/release/git-koi collect "$KOI_LOGIN" --output "$RUNNER_TEMP/koi-snapshot.json"
+          .git-koi-source/target/release/git-koi render "$RUNNER_TEMP/koi-snapshot.json" \
+            --output-dir "$RUNNER_TEMP/git-koi-output" --body white --size 256x256 --scale 2
+          test -s "$RUNNER_TEMP/git-koi-output/koi.gif"
 
       - name: Commit and push output
         run: |
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          
-          # Save the generated GIF temporarily outside the workspace checkout
-          cp ./git-koi.gif /tmp/git-koi.gif
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           # Switch to or create the orphan output branch
           if git ls-remote --exit-code --heads origin output; then
-            git checkout output
+            git fetch origin output
+            git switch -C output FETCH_HEAD
           else
-            git checkout --orphan output
-            git rm -rf .
+            git switch --orphan output
           fi
           
           # Move the GIF back into the root of the output branch
-          cp /tmp/git-koi.gif ./git-koi.gif
+          cp "$RUNNER_TEMP/git-koi-output/koi.gif" ./git-koi.gif
           git add git-koi.gif
-          
-          git commit -m "chore: update git-koi gif [skip ci]" || echo "No changes to commit"
-          git push origin output
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "chore: update git-koi gif [skip ci]"
+            git push origin HEAD:output
+          fi
